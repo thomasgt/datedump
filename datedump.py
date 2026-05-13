@@ -6,6 +6,8 @@ organizing them by date based on EXIF metadata or file modification time.
 
 import os
 import shutil
+import time
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, List, Tuple
@@ -16,9 +18,67 @@ from PIL import Image
 from PIL.ExifTags import TAGS
 from rich.console import Console
 from rich.table import Table
-from rich.progress import track
+from rich.progress import (
+    Progress,
+    SpinnerColumn,
+    BarColumn,
+    TaskProgressColumn,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
 
 console = Console()
+
+
+@dataclass
+class PhaseStats:
+    """Cumulative wall-clock and bytes for one processing phase."""
+    elapsed: float = 0.0       # total seconds spent in this phase
+    bytes_processed: int = 0   # total bytes read/written during this phase
+    count: int = 0             # number of files that hit this phase
+
+    def record(self, duration: float, nbytes: int = 0) -> None:
+        self.elapsed += duration
+        self.bytes_processed += nbytes
+        self.count += 1
+
+    @property
+    def throughput_mbps(self) -> float:
+        if self.elapsed <= 0:
+            return 0.0
+        return (self.bytes_processed / (1024 * 1024)) / self.elapsed
+
+    @property
+    def avg_ms(self) -> float:
+        if self.count == 0:
+            return 0.0
+        return (self.elapsed * 1000) / self.count
+
+
+@dataclass
+class ProcessingStats:
+    """Per-phase stats collected during the processing loop."""
+    date_lookup: PhaseStats = field(default_factory=PhaseStats)  # EXIF + stat fallback
+    dup_check: PhaseStats = field(default_factory=PhaseStats)    # MD5 of source + dest
+    copy: PhaseStats = field(default_factory=PhaseStats)         # shutil.copy2
+
+
+def format_live_stats(stats: ProcessingStats) -> str:
+    """
+    One-line status shown next to the progress bar, tuned for SD-card → NAS:
+      - date lookup: ms/file (SD-card per-file latency)
+      - dup check:   MB/s, only when re-runs hit existing files
+      - copy:        MB/s (NAS write throughput)
+    """
+    parts = []
+    if stats.date_lookup.count:
+        parts.append(f"date {stats.date_lookup.avg_ms:.0f} ms/f")
+    if stats.dup_check.count:
+        parts.append(f"dup {stats.dup_check.throughput_mbps:.1f} MB/s")
+    if stats.copy.count:
+        parts.append(f"copy {stats.copy.throughput_mbps:.1f} MB/s")
+    return "  ·  ".join(parts)
 
 
 def get_media_extensions() -> List[str]:
@@ -196,46 +256,116 @@ def organize_media(
     dest_dir: Path,
     dry_run: bool = False,
     skip_duplicates: bool = True
-) -> List[Tuple[Path, Path, str]]:
+) -> Tuple[List[Tuple[Path, Path, str]], ProcessingStats]:
     """
     Organize media files from source to destination by date.
-    Returns list of (source, destination, status) tuples.
+    Returns (results, stats) where results is a list of (source, destination, status)
+    tuples and stats is the per-phase timing/throughput data.
     """
-    results = []
+    results: List[Tuple[Path, Path, str]] = []
+    stats = ProcessingStats()
+
+    scan_start = time.perf_counter()
     media_files = find_all_media(source_dir)
-    
+    scan_elapsed = time.perf_counter() - scan_start
+
     if not media_files:
         console.print("[yellow]No media files found in source directory.[/yellow]")
-        return results
-    
-    console.print(f"Found [cyan]{len(media_files)}[/cyan] media files to process.")
-    
-    for media_path in track(media_files, description="Processing media files..."):
-        try:
-            date = get_file_datetime(media_path)
-            dest_path = get_destination_path(media_path, dest_dir, date)
-            
-            # Check for existing file
-            if dest_path.exists():
-                if skip_duplicates and files_are_identical(media_path, dest_path):
-                    results.append((media_path, dest_path, "skipped (duplicate)"))
-                    continue
-                else:
+        return results, stats
+
+    console.print(
+        f"Found [cyan]{len(media_files)}[/cyan] media files to process "
+        f"[dim](scan took {scan_elapsed:.1f}s)[/dim]."
+    )
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        TimeElapsedColumn(),
+        TimeRemainingColumn(),
+        TextColumn("{task.fields[live_stats]}"),
+        console=console,
+        transient=False,
+    ) as progress:
+        task = progress.add_task(
+            "Processing media files...",
+            total=len(media_files),
+            live_stats="",
+        )
+
+        for media_path in media_files:
+            try:
+                src_size = media_path.stat().st_size
+
+                # Phase 1: date lookup (EXIF read, with stat-mtime fallback)
+                t0 = time.perf_counter()
+                date = get_file_datetime(media_path)
+                stats.date_lookup.record(time.perf_counter() - t0, src_size)
+
+                dest_path = get_destination_path(media_path, dest_dir, date)
+
+                # Phase 2: duplicate check (only if dest exists and skipping is on)
+                if dest_path.exists():
+                    if skip_duplicates:
+                        t0 = time.perf_counter()
+                        identical = files_are_identical(media_path, dest_path)
+                        # both files are read in full for the hash compare
+                        dup_bytes = src_size + dest_path.stat().st_size
+                        stats.dup_check.record(time.perf_counter() - t0, dup_bytes)
+                        if identical:
+                            results.append((media_path, dest_path, "skipped (duplicate)"))
+                            progress.update(task, advance=1, live_stats=format_live_stats(stats))
+                            continue
                     dest_path = get_unique_filename(dest_path)
                     status = "copied (renamed)"
-            else:
-                status = "copied"
-            
-            if not dry_run:
-                dest_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(media_path, dest_path)
-                
-            results.append((media_path, dest_path, status))
-            
-        except Exception as e:
-            results.append((media_path, None, f"error: {str(e)}"))
-    
-    return results
+                else:
+                    status = "copied"
+
+                # Phase 3: copy
+                if not dry_run:
+                    dest_path.parent.mkdir(parents=True, exist_ok=True)
+                    t0 = time.perf_counter()
+                    shutil.copy2(media_path, dest_path)
+                    stats.copy.record(time.perf_counter() - t0, src_size)
+
+                results.append((media_path, dest_path, status))
+
+            except Exception as e:
+                results.append((media_path, None, f"error: {str(e)}"))
+
+            progress.update(task, advance=1, live_stats=format_live_stats(stats))
+
+    return results, stats
+
+
+def display_stats_summary(stats: ProcessingStats) -> None:
+    """Print a final per-phase breakdown after processing completes."""
+    table = Table(title="Per-phase Stats")
+    table.add_column("Phase", style="cyan")
+    table.add_column("Files", justify="right")
+    table.add_column("Total time", justify="right")
+    table.add_column("Avg / file", justify="right")
+    table.add_column("Throughput", justify="right", style="green")
+
+    for name, phase in (
+        ("date lookup", stats.date_lookup),
+        ("dup check", stats.dup_check),
+        ("copy", stats.copy),
+    ):
+        if phase.count == 0:
+            table.add_row(name, "0", "—", "—", "—")
+            continue
+        table.add_row(
+            name,
+            str(phase.count),
+            f"{phase.elapsed:.1f}s",
+            f"{phase.avg_ms:.0f} ms",
+            f"{phase.throughput_mbps:.1f} MB/s",
+        )
+
+    console.print(table)
 
 
 def display_results(results: List[Tuple[Path, Path, str]], dry_run: bool = False):
@@ -293,16 +423,18 @@ def main(source: Path, destination: Path, dry_run: bool, no_skip_duplicates: boo
     else:
         console.print()
     
-    results = organize_media(
+    results, stats = organize_media(
         source,
         destination,
         dry_run=dry_run,
         skip_duplicates=not no_skip_duplicates
     )
-    
+
     if results:
         display_results(results, dry_run=dry_run)
-    
+        console.print()
+        display_stats_summary(stats)
+
     if dry_run and results:
         console.print("\n[yellow]This was a dry run. Use without --dry-run to copy files.[/yellow]")
 
